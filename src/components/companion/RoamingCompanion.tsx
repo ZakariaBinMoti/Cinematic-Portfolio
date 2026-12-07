@@ -74,24 +74,27 @@ export default function RoamingCompanion({
       onDismissStateChange(dismissed);
     }
 
-    const checkMobile = () => {
+    const applyInitialOrResize = (isResize: boolean) => {
       const mobile = window.innerWidth < 768;
       setIsMobile(mobile);
 
       if (mobile) {
         setPositionX(window.innerWidth - 96);
         setPositionY(window.innerHeight - 170);
-      } else {
-        // Safe spawn area on desktop
-        const spawnX = Math.floor(120 + Math.random() * (window.innerWidth - 320));
+      } else if (!isResize) {
+        const spawnX = Math.floor(120 + Math.random() * Math.max(80, window.innerWidth - 320));
         const spawnY = Math.floor(window.innerHeight - 160);
         setPositionX(spawnX);
         setPositionY(spawnY);
+      } else {
+        setPositionX((prev) => Math.max(60, Math.min(window.innerWidth - 120, prev)));
+        setPositionY((prev) => Math.max(90, Math.min(window.innerHeight - 130, prev)));
       }
     };
 
-    checkMobile();
-    window.addEventListener("resize", checkMobile);
+    const handleResize = () => applyInitialOrResize(true);
+    applyInitialOrResize(false);
+    window.addEventListener("resize", handleResize);
 
     // Listen for re-summon event (from floating chat launcher or dialog)
     const handleSummon = () => {
@@ -108,7 +111,7 @@ export default function RoamingCompanion({
     window.addEventListener("summon-companion", handleSummon);
 
     return () => {
-      window.removeEventListener("resize", checkMobile);
+      window.removeEventListener("resize", handleResize);
       window.removeEventListener("summon-companion", handleSummon);
     };
   }, [onDismissStateChange]);
@@ -410,13 +413,7 @@ export default function RoamingCompanion({
     }, 100);
   };
 
-  // 13. Click & Tap Handlers: Single click / tap cleanly opens chat
-  const handleTap = () => {
-    if (isRealDragRef.current) return;
-    playTapPip();
-    onOpenChat();
-  };
-
+  // 13. Click Handler: Single click cleanly opens chat without firing alongside drag/tap
   const handleClick = (e: React.MouseEvent) => {
     if (isRealDragRef.current) return;
 
@@ -468,7 +465,6 @@ export default function RoamingCompanion({
           onPointerDown={handlePointerDown}
           onDragStart={handleDragStart}
           onDragEnd={handleDragEnd}
-          onTap={handleTap}
           onClick={handleClick}
           initial={{ opacity: 0, scale: 0.3, x: positionX, y: positionY }}
           animate={

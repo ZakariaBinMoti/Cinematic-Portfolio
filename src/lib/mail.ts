@@ -89,3 +89,87 @@ export async function sendPasswordRecoveryEmail(
     error: "Outgoing email service is not configured on the live server. Please sign in directly using 'Continue with Google', or configure SMTP in your server environment variables.",
   };
 }
+
+export interface LeadNotificationPayload {
+  name?: string;
+  email: string;
+  storeUrl?: string;
+  projectBudget?: string;
+  message?: string;
+  source?: string;
+}
+
+/**
+ * Sends a non-blocking email alert to ADMIN_EMAIL when a new lead is captured.
+ * Gracefully no-ops if SMTP is not configured.
+ */
+export async function sendNewLeadNotificationEmail(
+  lead: LeadNotificationPayload
+): Promise<{ sent: boolean; error?: string }> {
+  const host = process.env.SMTP_HOST || "smtp.gmail.com";
+  const port = Number(process.env.SMTP_PORT) || 465;
+  const user = process.env.SMTP_USER || process.env.ADMIN_EMAIL;
+  const pass = process.env.SMTP_PASS || process.env.GMAIL_APP_PASSWORD;
+  const adminEmail = process.env.ADMIN_EMAIL || user;
+  const from = process.env.SMTP_FROM || `"Zakaria Portfolio AI" <${user}>`;
+
+  if (!user || !pass || !adminEmail) {
+    if (process.env.NODE_ENV === "development") {
+      console.log(`[Lead Alert] New lead captured (SMTP not configured): ${lead.email}`);
+    }
+    return { sent: false };
+  }
+
+  try {
+    const transporter = nodemailer.createTransport({
+      host,
+      port,
+      secure: port === 465,
+      auth: { user, pass },
+    });
+
+    const escapeHtml = (str?: string) =>
+      (str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+
+    const html = `
+      <div style="background-color:#090b11;color:#f3f4f6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;padding:32px 20px;">
+        <div style="max-width:520px;margin:0 auto;background:#111420;border:1px solid rgba(246,96,45,0.3);border-radius:16px;padding:24px;">
+          <p style="margin:0 0 6px;font-size:11px;letter-spacing:1.2px;text-transform:uppercase;color:#fe743d;font-weight:700;">
+            Zaki AI Companion • New Lead
+          </p>
+          <h2 style="margin:0 0 18px;font-size:20px;color:#ffffff;">New Project Inquiry Captured</h2>
+          <table style="width:100%;border-collapse:collapse;font-size:13px;color:#d4d4d8;">
+            <tr><td style="padding:6px 0;color:#a1a1aa;width:120px;">Name</td><td style="padding:6px 0;color:#fff;">${escapeHtml(lead.name) || "Not provided"}</td></tr>
+            <tr><td style="padding:6px 0;color:#a1a1aa;">Email</td><td style="padding:6px 0;color:#fe743d;">${escapeHtml(lead.email)}</td></tr>
+            <tr><td style="padding:6px 0;color:#a1a1aa;">Store / Site</td><td style="padding:6px 0;color:#fff;">${escapeHtml(lead.storeUrl) || "Not provided"}</td></tr>
+            <tr><td style="padding:6px 0;color:#a1a1aa;">Budget</td><td style="padding:6px 0;color:#fff;">${escapeHtml(lead.projectBudget) || "Not specified"}</td></tr>
+            <tr><td style="padding:6px 0;color:#a1a1aa;">Source</td><td style="padding:6px 0;color:#fff;">${escapeHtml(lead.source) || "website_ai_companion"}</td></tr>
+          </table>
+          ${
+            lead.message
+              ? `<div style="margin-top:16px;padding:12px 14px;border-radius:10px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);font-size:13px;line-height:1.5;color:#e4e4e7;">${escapeHtml(lead.message)}</div>`
+              : ""
+          }
+        </div>
+      </div>
+    `;
+
+    await transporter.sendMail({
+      from,
+      to: adminEmail,
+      replyTo: lead.email,
+      subject: `New Portfolio Lead: ${lead.name || lead.email}`,
+      text: `New lead captured via ${lead.source || "website_ai_companion"}\nName: ${lead.name || "-"}\nEmail: ${lead.email}\nStore: ${lead.storeUrl || "-"}\nBudget: ${lead.projectBudget || "-"}\nMessage: ${lead.message || "-"}`,
+      html,
+    });
+
+    return { sent: true };
+  } catch (err: any) {
+    console.error("[Mail Error] Failed to send lead alert:", err);
+    return { sent: false, error: err?.message || "SMTP error" };
+  }
+}

@@ -1,144 +1,212 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getLivePortfolioKnowledge } from "@/lib/ai-knowledge";
+import { getLivePortfolioKnowledge, KnowledgeSnapshot } from "@/lib/ai-knowledge";
 import dbConnect from "@/lib/mongodb";
 import Lead from "@/models/Lead";
+import Activity from "@/models/Activity";
+import { sendNewLeadNotificationEmail } from "@/lib/mail";
+import { getLocalKokoro, isLocalKokoroSupported } from "@/lib/local-kokoro";
 
 interface ChatMessage {
   role: "user" | "assistant";
   text: string;
 }
 
-interface ExtractedLead {
-  email: string | null;
-  name: string | null;
-  storeUrl: string | null;
+interface PageContext {
+  pathname?: string;
+  activeSection?: string | null;
 }
 
+interface ExtractedLead {
+  email: string | null;
+  historyEmail: string | null;
+  name: string | null;
+  storeUrl: string | null;
+  budget: string | null;
+}
+
+const FAST_CHAT_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
+
+const EMAIL_REGEX = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/;
+
+const STOP_WORDS = new Set([
+  "the", "and", "for", "with", "that", "this", "from", "your", "have", "what",
+  "about", "some", "into", "more", "most", "does", "will", "can", "you", "are",
+  "how", "tell", "show", "give", "zakaria", "zaki", "please", "any", "built",
+  "made", "build", "make", "need", "want", "like", "know", "projects", "project",
+]);
+
 function extractLeadInfo(message: string, history: ChatMessage[]): ExtractedLead {
-  const combined = [...history.map((m) => m.text), message].join(" ");
+  const userHistoryText = history
+    .filter((m) => m.role === "user")
+    .map((m) => m.text)
+    .join(" ");
 
-  // 1. Extract email (checks current message first, then conversation history)
-  const currentEmailMatch = message.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
-  const historyEmailMatch = combined.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
-  const email = currentEmailMatch
-    ? currentEmailMatch[0].toLowerCase()
-    : historyEmailMatch
-    ? historyEmailMatch[0].toLowerCase()
-    : null;
+  const currentEmailMatch = message.match(EMAIL_REGEX);
+  const historyEmailMatch = userHistoryText.match(EMAIL_REGEX);
 
-  // 2. Extract client name (e.g. "I'm David", "My name is John Miller", "David, david@brand.com")
-  let name: string | null = null;
-  const namePatterns = [
-    /(?:my name is|i am|i'm|name is|this is)\s+([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+)?)/i,
-    /(?:call me)\s+([A-Z][a-zA-Z]+)/i,
-    /^([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+)?)[,\s]+.*@[a-zA-Z0-9.-]+/i,
-  ];
-  for (const pat of namePatterns) {
-    const match = message.match(pat);
-    if (match && match[1]) {
-      let candidate = match[1].trim();
-      // Remove trailing prepositions like "from ...", "at ...", "with ..."
-      candidate = candidate.replace(/\s+(?:from|at|with|of)\b.*$/i, "").trim();
-      const lowerCandidate = candidate.toLowerCase();
-      const stopWords = ["shopify", "liquid", "zakaria", "zaki", "developer", "engineer", "looking", "interested", "sure", "hello", "hi", "hey"];
-      if (!stopWords.includes(lowerCandidate) && candidate.length > 1) {
-        name = candidate;
-        break;
+  const email = currentEmailMatch ? currentEmailMatch[0].toLowerCase() : null;
+  const historyEmail = historyEmailMatch ? historyEmailMatch[0].toLowerCase() : null;
+
+  // Extract name from current message first, then fallback to earlier user messages
+  const extractNameFromText = (text: string): string | null => {
+    const cleanText = text.replace(EMAIL_REGEX, " ").trim();
+    const namePatterns = [
+      /(?:my name is|i am|i'm|name is|this is|call me)\s+([a-zA-Z]+(?:\s+[a-zA-Z]+)?)/i,
+      /^([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+)?)[,\s]+/,
+    ];
+    const invalidNames = new Set([
+      "shopify", "liquid", "zakaria", "zaki", "developer", "engineer", "looking",
+      "interested", "sure", "hello", "hi", "hey", "building", "trying", "running",
+      "planning", "here", "ready", "open", "need", "wanting",
+    ]);
+
+    for (const pat of namePatterns) {
+      const match = cleanText.match(pat);
+      if (match?.[1]) {
+        const candidate = match[1]
+          .replace(/\s+(?:from|at|with|of|and|my|for|in|to|about|looking|building|email)\b.*$/i, "")
+          .trim();
+        const words = candidate.split(/\s+/).filter(Boolean);
+        if (
+          words.length > 0 &&
+          words.length <= 2 &&
+          candidate.length > 1 &&
+          !words.some((w) => invalidNames.has(w.toLowerCase()))
+        ) {
+          return words
+            .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+            .join(" ");
+        }
       }
     }
-  }
+    return null;
+  };
 
-  // 3. Extract store / website URL
-  let storeUrl: string | null = null;
-  const urlMatch = message.match(/(?:https?:\/\/)?([a-zA-Z0-9-]+\.(?:myshopify\.com|[a-zA-Z]{2,}))(?:\/[^\s]*)?/i);
-  if (urlMatch && urlMatch[1]) {
-    const domain = urlMatch[1].toLowerCase();
-    const commonMailHosts = [
-      "gmail.com",
-      "yahoo.com",
-      "outlook.com",
-      "hotmail.com",
-      "icloud.com",
-      "proton.me",
-      "protonmail.com",
-      "google.com",
-    ];
-    if (!commonMailHosts.includes(domain)) {
-      storeUrl = urlMatch[0];
-    }
-  }
+  const name = extractNameFromText(message) || extractNameFromText(userHistoryText);
 
-  return { email, name, storeUrl };
+  // Extract store / website URL after stripping email addresses so email domains aren't misread as storeUrl
+  const extractStoreFromText = (text: string): string | null => {
+    const withoutEmails = text.replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, " ");
+    const urlMatch = withoutEmails.match(
+      /(?:https?:\/\/|www\.)[^\s<,)]+|[a-zA-Z0-9-]+\.(?:myshopify\.com|com|io|co|net|org|store|shop|dev|app)(?:\/[^\s<,)]*)?/i
+    );
+    if (!urlMatch) return null;
+    const raw = urlMatch[0].replace(/[.,;!?]+$/, "");
+    const lowerDomain = raw.toLowerCase();
+    const ignored = ["gmail.com", "yahoo.com", "outlook.com", "hotmail.com", "hellozakaria.com"];
+    if (ignored.some((d) => lowerDomain.includes(d))) return null;
+    return raw;
+  };
+
+  const storeUrl = extractStoreFromText(message) || extractStoreFromText(userHistoryText);
+
+  // Extract rough budget mention if present
+  const budgetMatch = message.match(/(\$[\d,]+(?:\s*[-–to]+\s*\$?[\d,]+)?k?|\b\d+k\b)/i);
+  const budget = budgetMatch ? budgetMatch[0] : null;
+
+  return { email, historyEmail, name, storeUrl, budget };
+}
+
+function detectIntent(message: string) {
+  const lower = message.toLowerCase();
+
+  const isHireIntent =
+    /\b(hire|quote|pricing|price|rate|rates|cost|meeting|calendly|book a call|work with|collaborate|inquire|inquiry|consult|consultation|build a store|build my store|rebuild|redesign|migrate|migration|audit my store|availability|available)\b/i.test(
+      lower
+    );
+
+  const explicitProjectRequest =
+    /\b(show|see|view|list|top|best|featured)\b.*\b(project|projects|work|store|stores|portfolio|case stud)/i.test(
+      lower
+    ) ||
+    /\b(what have you built|past work|live stores|case studies|examples)\b/i.test(lower);
+
+  return { isHireIntent, explicitProjectRequest };
 }
 
 function findRelatedProjects(
   query: string,
+  reply: string,
   projects: any[],
-  isHireIntent: boolean
+  caseStudies: any[],
+  isHireIntent: boolean,
+  explicitProjectRequest: boolean
 ): any[] {
   if (!projects || projects.length === 0) return [];
+  if (isHireIntent && !explicitProjectRequest) return [];
 
-  const lower = query.toLowerCase();
+  const qLower = query.toLowerCase();
+  const rLower = reply.toLowerCase();
 
-  // If user is inquiring about hiring, rates, quotes, or contact, NEVER show random projects unless they explicitly asked to view past projects
-  const explicitProjectRequest =
-    lower.includes("show project") ||
-    lower.includes("see project") ||
-    lower.includes("view project") ||
-    lower.includes("past work") ||
-    lower.includes("portfolio") ||
-    lower.includes("case stud") ||
-    lower.includes("show me your work") ||
-    lower.includes("what have you built");
+  const tokens = qLower
+    .replace(/[^a-z0-9.\s-]/g, " ")
+    .split(/\s+/)
+    .filter((t) => t.length >= 2 && !STOP_WORDS.has(t));
 
-  if (isHireIntent && !explicitProjectRequest) {
-    return [];
+  const csBySlug = new Map<string, any>();
+  for (const cs of caseStudies || []) {
+    if (cs.slug) csBySlug.set(cs.slug.toLowerCase(), cs);
   }
 
-  // Match if a specific project title or slug was mentioned in user query
-  const matched = projects.filter((p) => {
+  const scored = projects.map((p) => {
+    let score = 0;
     const titleLower = (p.title || "").toLowerCase();
+    const descLower = (p.description || "").toLowerCase();
     const slugLower = (p.caseStudySlug || "").toLowerCase();
-    return (
-      (titleLower && lower.includes(titleLower)) ||
-      (slugLower && lower.includes(slugLower))
-    );
+    const stackLower = Array.isArray(p.techStack) ? p.techStack.join(" ").toLowerCase() : "";
+    const linkedCs = slugLower ? csBySlug.get(slugLower) : null;
+    const csText = linkedCs
+      ? `${linkedCs.summary || ""} ${(linkedCs.services || []).join(" ")}`.toLowerCase()
+      : "";
+
+    // Direct title or slug mention in query or AI reply
+    if (titleLower && qLower.includes(titleLower)) score += 20;
+    if (slugLower && qLower.includes(slugLower)) score += 16;
+    if (titleLower && rLower.includes(titleLower)) score += 12;
+
+    // Keyword/stack overlap from query
+    for (const token of tokens) {
+      if (titleLower.includes(token)) score += 6;
+      if (stackLower.includes(token)) score += 5;
+      if (descLower.includes(token)) score += 3;
+      if (csText.includes(token)) score += 2;
+    }
+
+    return { project: p, score };
+  });
+
+  const matched = scored
+    .filter((item) => item.score >= 5)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 2)
+    .map((item) => item.project);
+
+  const formatCard = (p: any) => ({
+    title: p.title,
+    description: p.description,
+    techStack: p.techStack || [],
+    liveLink: p.liveLink || "",
+    caseStudySlug: p.caseStudySlug || "",
+    imageUrl: p.imageUrl || "",
   });
 
   if (matched.length > 0) {
-    return matched.slice(0, 2).map((p) => ({
-      title: p.title,
-      description: p.description,
-      techStack: p.techStack || [],
-      liveLink: p.liveLink || "",
-      caseStudySlug: p.caseStudySlug || "",
-      imageUrl: p.imageUrl || "",
-    }));
+    return matched.map(formatCard);
   }
 
-  // If user explicitly asked for projects/work/case studies
-  if (
-    lower.includes("what project") ||
-    lower.includes("top project") ||
-    lower.includes("featured work") ||
-    lower.includes("portfolio") ||
-    lower.includes("case study") ||
-    lower.includes("what have you built")
-  ) {
-    return projects.slice(0, 2).map((p) => ({
-      title: p.title,
-      description: p.description,
-      techStack: p.techStack || [],
-      liveLink: p.liveLink || "",
-      caseStudySlug: p.caseStudySlug || "",
-      imageUrl: p.imageUrl || "",
-    }));
+  if (explicitProjectRequest) {
+    return projects.slice(0, 2).map(formatCard);
   }
 
   return [];
 }
 
-function computeFollowUps(query: string, reply: string, isHireIntent: boolean, leadCaptured: boolean): string[] {
+function computeFollowUps(
+  query: string,
+  reply: string,
+  isHireIntent: boolean,
+  leadCaptured: boolean
+): string[] {
   if (leadCaptured) {
     return [
       "See live case studies 📈",
@@ -166,7 +234,7 @@ function computeFollowUps(query: string, reply: string, isHireIntent: boolean, l
     return [
       "What tech stack was used? ⚡",
       "How to hire Zakaria ✉️",
-      "Explore Shopify OS 2.0 🛍️",
+      "See live case studies 📈",
     ];
   }
 
@@ -179,7 +247,7 @@ function computeFollowUps(query: string, reply: string, isHireIntent: boolean, l
   ) {
     return [
       "Top Shopify projects? 🚀",
-      "See case studies 📊",
+      "Work experience & roles 💼",
       "Inquire / Hire Zakaria ✉️",
     ];
   }
@@ -191,242 +259,514 @@ function computeFollowUps(query: string, reply: string, isHireIntent: boolean, l
   ];
 }
 
+function buildDynamicFallbackReply(
+  message: string,
+  snapshot: KnowledgeSnapshot,
+  leadInfo: ExtractedLead,
+  leadCaptured: boolean,
+  isHireIntent: boolean
+): string {
+  const lower = message.toLowerCase();
+  const {
+    projects = [],
+    caseStudies = [],
+    blogs = [],
+    experiences = [],
+    education = [],
+    skills = [],
+    achievements = [],
+    contact = {},
+  } = snapshot;
+
+  if (leadCaptured && leadInfo.email) {
+    return `Thank you${leadInfo.name ? ` ${leadInfo.name}` : ""}! I have sent your details directly to Zakaria. He will review your message and reach out to you at ${leadInfo.email} within 24 hours.`;
+  }
+
+  if (isHireIntent) {
+    return "Zakaria is open for custom Shopify OS 2.0 themes, headless storefronts, and architectural consulting. What is your name, email or store URL, and what are you looking to build or optimize?";
+  }
+
+  if (/\b(experience|career|work history|company|companies|role|roles|job)\b/i.test(lower)) {
+    if (experiences.length > 0) {
+      const items = experiences
+        .slice(0, 3)
+        .map(
+          (e: any) =>
+            `${e.title} at ${e.company} (${e.startDate || ""} - ${e.endDate || "Present"})`
+        )
+        .join("; ");
+      return `Zakaria's recent engineering roles include ${items}. You can also check the Experience section for full details on each position.`;
+    }
+    return "Zakaria serves as a Lead Software Engineer and Shopify Architect, leading production theme builds and full-stack eCommerce deliveries for global clients.";
+  }
+
+  if (/\b(education|degree|university|college|school|cgpa|study|studied)\b/i.test(lower)) {
+    if (education.length > 0) {
+      const first = education[0];
+      return `Zakaria holds a ${first.degree} from ${first.school} (${first.years}${first.score ? `, ${first.score}` : ""}).`;
+    }
+    return "Zakaria earned a B.Sc. in Computer Science and Engineering from East West University, Dhaka.";
+  }
+
+  if (/\b(blog|article|articles|guide|guides|post|posts|seo)\b/i.test(lower)) {
+    if (blogs.length > 0) {
+      const list = blogs.slice(0, 3).map((b: any) => b.title).join(", ");
+      return `Zakaria publishes technical eCommerce and engineering guides on the Blog, including ${list}.`;
+    }
+    return "You can read Zakaria's engineering articles on Shopify Liquid optimization, headless vs. Liquid architecture, and technical SEO in the Blog section.";
+  }
+
+  if (/\b(case stud|josh coppins|swell|becca)\b/i.test(lower)) {
+    if (caseStudies.length > 0) {
+      const list = caseStudies
+        .slice(0, 3)
+        .map((cs: any) => `${cs.title}: ${cs.summary}`)
+        .join(" ");
+      return `Here are Zakaria's featured case studies: ${list}`;
+    }
+    return "You can explore detailed architecture and performance case studies in the Case Studies section.";
+  }
+
+  if (/\b(project|projects|store|stores|work|portfolio|built)\b/i.test(lower)) {
+    const top = projects.slice(0, 3);
+    if (top.length > 0) {
+      const list = top
+        .map((p: any) => `${p.title} (${p.description || "eCommerce storefront"})`)
+        .join("; ");
+      return `Some of Zakaria's featured projects include ${list}. Ask about any specific store or tech stack for more detail!`;
+    }
+    return "Zakaria has delivered production Shopify themes and custom Next.js web applications showcased in the Projects section.";
+  }
+
+  if (/\b(contact|email|call|reach|touch|linkedin|github|resume|cv)\b/i.test(lower)) {
+    const email = contact?.email || "zakaria.binmoti@gmail.com";
+    return `You can reach Zakaria directly at ${email} or connect via LinkedIn and GitHub in the Contact section. You can also share your email and project goals right here!`;
+  }
+
+  if (/\b(skill|stack|tech|liquid|next|react|shopify|typescript|mongo)\b/i.test(lower)) {
+    if (skills.length > 0) {
+      const summary = skills
+        .slice(0, 3)
+        .map((s: any) => `${s.category}: ${(s.items || []).slice(0, 4).join(", ")}`)
+        .join("; ");
+      return `Zakaria's core technical stack spans ${summary}.`;
+    }
+    return "Zakaria specializes in Shopify OS 2.0 and Liquid architecture, Next.js, React, TypeScript, Tailwind CSS, Node.js, and MongoDB.";
+  }
+
+  if (/\b(achievement|metric|metrics|stats|how many|numbers|who is zakaria|about|who are you)\b/i.test(lower)) {
+    const highlight = achievements?.[0]
+      ? `${achievements[0].value} ${achievements[0].label}`
+      : "250+ Websites Delivered";
+    return `Zakaria Bin Moti is a Lead Software Engineer and Shopify OS 2.0 Architect (${highlight}). Ask me about his projects, tech stack, experience, or how to hire him!`;
+  }
+
+  return "Hi! I am Zaki, Zakaria's AI assistant. Ask me about his Shopify architecture, featured projects, career experience, tech stack, or how to start a project together.";
+}
+
+async function handleLeadCapture(
+  message: string,
+  leadInfo: ExtractedLead,
+  sessionId: string | undefined,
+  isHireIntent: boolean,
+  req: NextRequest
+): Promise<boolean> {
+  const targetEmail = leadInfo.email || leadInfo.historyEmail;
+  if (!targetEmail) return false;
+
+  const hasNewContactEmail = Boolean(leadInfo.email);
+  const hasNewSupplementalInfo = Boolean(
+    leadInfo.historyEmail && (leadInfo.storeUrl || leadInfo.budget || leadInfo.name)
+  );
+
+  if (!hasNewContactEmail && !hasNewSupplementalInfo) {
+    return false;
+  }
+
+  try {
+    await dbConnect();
+
+    const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    const existingQuery = sessionId
+      ? {
+          email: targetEmail,
+          $or: [
+            { "metadata.chatSessionId": sessionId },
+            { source: "website_ai_companion", createdAt: { $gte: twentyFourHoursAgo } },
+          ],
+        }
+      : {
+          email: targetEmail,
+          source: "website_ai_companion",
+          createdAt: { $gte: twentyFourHoursAgo },
+        };
+
+    const existingLead = await Lead.findOne(existingQuery).sort({ createdAt: -1 });
+
+    if (existingLead) {
+      const updates: Record<string, any> = {};
+      if (leadInfo.name && !existingLead.name) updates.name = leadInfo.name;
+      if (leadInfo.storeUrl && !existingLead.storeUrl) updates.storeUrl = leadInfo.storeUrl;
+      if (leadInfo.budget && !existingLead.projectBudget) updates.projectBudget = leadInfo.budget;
+
+      const prevMsg = existingLead.message || "";
+      if (message && !prevMsg.includes(message)) {
+        updates.message = prevMsg ? `${prevMsg}\n---\n${message}` : message;
+      }
+
+      if (Object.keys(updates).length > 0) {
+        await Lead.updateOne({ _id: existingLead._id }, { $set: updates });
+      }
+      return hasNewContactEmail;
+    }
+
+    if (!hasNewContactEmail) return false;
+
+    const score =
+      45 +
+      (leadInfo.name ? 10 : 0) +
+      (leadInfo.storeUrl ? 15 : 0) +
+      (leadInfo.budget ? 15 : 0) +
+      (isHireIntent ? 10 : 0);
+
+    const created = await Lead.create({
+      name: leadInfo.name || undefined,
+      email: targetEmail,
+      storeUrl: leadInfo.storeUrl || undefined,
+      projectBudget: leadInfo.budget || undefined,
+      message,
+      source: "website_ai_companion",
+      channel: "website",
+      status: "new",
+      priority: score >= 75 ? "high" : "medium",
+      leadScore: Math.min(95, score),
+      metadata: {
+        detectedInChat: true,
+        chatSessionId: sessionId || undefined,
+        userAgent: req.headers.get("user-agent") || undefined,
+        referer: req.headers.get("referer") || undefined,
+      },
+    });
+
+    await Activity.create({
+      leadId: created._id,
+      type: "created",
+      description: "Lead captured conversationally via Zaki AI Companion",
+      newValue: "new",
+      performedBy: "ai",
+    }).catch(() => {});
+
+    // Non-blocking notification email if SMTP configured
+    sendNewLeadNotificationEmail({
+      name: leadInfo.name || undefined,
+      email: targetEmail,
+      storeUrl: leadInfo.storeUrl || undefined,
+      projectBudget: leadInfo.budget || undefined,
+      message,
+      source: "website_ai_companion",
+    }).catch(() => {});
+
+    return true;
+  } catch (err) {
+    console.warn("Auto-lead capture error:", err);
+    return false;
+  }
+}
+
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
     const message: string = (body?.message || "").trim();
     const history: ChatMessage[] = Array.isArray(body?.history) ? body.history : [];
+    const sessionId: string | undefined =
+      typeof body?.sessionId === "string" ? body.sessionId.slice(0, 80) : undefined;
+    const pageContext: PageContext = body?.pageContext || {};
+    const wantsStream = Boolean(body?.stream);
 
     if (!message) {
       return NextResponse.json({ error: "Message is required" }, { status: 400 });
     }
 
-    const lower = message.toLowerCase();
+    // Pre-warm local Kokoro TTS silently while LLM generates response
+    if (isLocalKokoroSupported()) {
+      getLocalKokoro().catch(() => {});
+    }
 
-    // Check hiring or project collaboration intent
-    const isHireIntent =
-      lower.includes("hire") ||
-      lower.includes("quote") ||
-      lower.includes("price") ||
-      lower.includes("rate") ||
-      lower.includes("meeting") ||
-      lower.includes("work with") ||
-      lower.includes("collaborate") ||
-      lower.includes("inquire") ||
-      lower.includes("consult") ||
-      lower.includes("build a store") ||
-      lower.includes("build my store") ||
-      lower.includes("rebuild") ||
-      lower.includes("redesign") ||
-      lower.includes("theme development");
-
-    // 1. Conversational Lead Detection & Extraction
+    const { isHireIntent, explicitProjectRequest } = detectIntent(message);
     const leadInfo = extractLeadInfo(message, history);
-    let leadCaptured = false;
 
-    if (leadInfo.email) {
-      try {
-        await dbConnect();
-        await Lead.create({
-          name: leadInfo.name || undefined,
-          email: leadInfo.email,
-          storeUrl: leadInfo.storeUrl || undefined,
-          message: message,
-          source: "website_ai_companion",
-          channel: "website",
-          status: "new",
-          metadata: {
-            detectedInChat: true,
-            userAgent: req.headers.get("user-agent") || undefined,
-            referer: req.headers.get("referer") || undefined,
-          },
+    // Run lead capture & live portfolio fetch concurrently
+    const [leadCaptured, knowledge] = await Promise.all([
+      handleLeadCapture(message, leadInfo, sessionId, isHireIntent, req),
+      getLivePortfolioKnowledge(),
+    ]);
+
+    const { systemPrompt, dataSnapshot } = knowledge;
+    const { projects = [], caseStudies = [] } = dataSnapshot;
+
+    // Build Gemini contents
+    const contents: any[] = [];
+    for (const msg of history.slice(-8)) {
+      if (msg?.text) {
+        contents.push({
+          role: msg.role === "assistant" ? "model" : "user",
+          parts: [{ text: msg.text }],
         });
-        leadCaptured = true;
-        console.log(`[Auto-Lead] Captured lead from chat: ${leadInfo.email} (${leadInfo.name || "Anonymous"})`);
-      } catch (leadErr) {
-        console.warn("Auto-lead capture error:", leadErr);
       }
     }
 
-    // 2. Fetch live portfolio knowledge (always synced with MongoDB)
-    const { systemPrompt, dataSnapshot } = await getLivePortfolioKnowledge();
-    const { projects = [], caseStudies = [], contact = {} } = dataSnapshot;
+    const contextHints: string[] = [];
+    if (pageContext?.pathname && pageContext.pathname !== "/") {
+      contextHints.push(`Visitor is currently viewing page: ${pageContext.pathname}`);
+    } else if (pageContext?.activeSection) {
+      contextHints.push(`Visitor is currently viewing the #${pageContext.activeSection} section`);
+    }
+    if (leadCaptured && leadInfo.email) {
+      contextHints.push(
+        `The visitor just provided their email (${leadInfo.email}${leadInfo.name ? `, Name: ${leadInfo.name}` : ""}) in this message. Confirm warmly that you recorded and sent their details directly to Zakaria and he will reply within 24 hours.`
+      );
+    }
 
-    // 3. Check for Gemini API Key in environment
+    const augmentedMessage =
+      contextHints.length > 0
+        ? `${message}\n\n[Context: ${contextHints.join(" | ")}]`
+        : message;
+
+    contents.push({
+      role: "user",
+      parts: [{ text: augmentedMessage }],
+    });
+
     const geminiKey = process.env.GEMINI_API_KEY;
 
-    if (geminiKey) {
-      try {
-        const contents: any[] = [];
+    // Helper to build final metadata payload
+    const buildFinalMeta = (replyText: string, provider: string) => {
+      const relatedProjects = findRelatedProjects(
+        message,
+        replyText,
+        projects,
+        caseStudies,
+        isHireIntent,
+        explicitProjectRequest
+      );
+      const suggestedFollowUps = computeFollowUps(
+        message,
+        replyText,
+        isHireIntent,
+        leadCaptured
+      );
 
-        // Include last 6 messages of conversation context for continuity
-        const recentHistory = history.slice(-6);
-        for (const msg of recentHistory) {
-          contents.push({
-            role: msg.role === "assistant" ? "model" : "user",
-            parts: [{ text: msg.text }],
-          });
-        }
+      return {
+        reply: replyText,
+        provider,
+        relatedProjects,
+        suggestedFollowUps,
+        showLeadForm: isHireIntent && !leadCaptured && !leadInfo.historyEmail,
+        leadCaptured,
+        leadData: leadCaptured
+          ? { name: leadInfo.name, email: leadInfo.email, storeUrl: leadInfo.storeUrl }
+          : undefined,
+      };
+    };
 
-        // Add current message with contextual guidance if user gave their contact info
-        let augmentedMessage = message;
-        if (leadCaptured && leadInfo.email) {
-          augmentedMessage += `\n[System Note: The visitor just provided their contact email (${leadInfo.email}${leadInfo.name ? `, Name: ${leadInfo.name}` : ""}). Confirm warmly that you have sent their message and details directly to Zakaria and that he will respond to their email within 24 hours. Do not show project lists.]`;
-        }
+    // === STREAMING MODE (SSE) ===
+    if (wantsStream) {
+      const encoder = new TextEncoder();
 
-        contents.push({
-          role: "user",
-          parts: [{ text: augmentedMessage }],
-        });
-
-        const candidateModels = [
-          "gemini-3.5-flash-lite",
-          "gemini-3.5-flash",
-          "gemini-flash-latest",
-          "gemini-2.5-flash",
-        ];
-
-        for (const model of candidateModels) {
+      if (geminiKey) {
+        for (const model of FAST_CHAT_MODELS) {
           try {
             const geminiRes = await fetch(
-              `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiKey}`,
+              `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${geminiKey}`,
               {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
+                signal: AbortSignal.timeout(10000),
                 body: JSON.stringify({
                   contents,
-                  systemInstruction: {
-                    parts: [{ text: systemPrompt }],
-                  },
+                  systemInstruction: { parts: [{ text: systemPrompt }] },
                   generationConfig: {
-                    temperature: 0.65,
-                    maxOutputTokens: 250,
+                    temperature: 0.6,
+                    maxOutputTokens: 600,
                   },
                 }),
               }
             );
 
-            if (geminiRes.ok) {
-              const geminiData = await geminiRes.json();
-              const reply = geminiData?.candidates?.[0]?.content?.parts?.[0]?.text;
-              if (reply) {
-                const cleanReply = reply.trim();
-                const relatedProjects = findRelatedProjects(message, projects, isHireIntent);
-                const suggestedFollowUps = computeFollowUps(message, cleanReply, isHireIntent, leadCaptured);
-
-                return NextResponse.json({
-                  reply: cleanReply,
-                  provider: model,
-                  relatedProjects,
-                  suggestedFollowUps,
-                  showLeadForm: isHireIntent && !leadCaptured,
-                  leadCaptured,
-                  leadData: leadCaptured ? leadInfo : undefined,
-                });
-              }
-            } else {
-              const err = await geminiRes.json().catch(() => ({}));
-              console.warn(`Model ${model} returned ${geminiRes.status}:`, err?.error?.message);
+            if (!geminiRes.ok || !geminiRes.body) {
+              const errMsg = await geminiRes.text().catch(() => "");
+              console.warn(`[AI Chat SSE] ${model} returned ${geminiRes.status}:`, errMsg.slice(0, 180));
+              continue;
             }
-          } catch (modelErr) {
-            console.warn(`Error trying ${model}:`, modelErr);
+
+            const upstreamBody = geminiRes.body;
+            const stream = new ReadableStream({
+              async start(controller) {
+                const reader = upstreamBody.getReader();
+                const decoder = new TextDecoder();
+                let sseBuffer = "";
+                let fullReply = "";
+
+                const sendEvent = (payload: Record<string, any>) => {
+                  controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
+                };
+
+                const processBlock = (block: string) => {
+                  const dataLines = block
+                    .split("\n")
+                    .filter((l) => l.startsWith("data:"))
+                    .map((l) => l.slice(5).trim());
+
+                  if (dataLines.length === 0) return;
+                  const jsonStr = dataLines.join("\n");
+                  if (!jsonStr || jsonStr === "[DONE]") return;
+
+                  try {
+                    const parsed = JSON.parse(jsonStr);
+                    const parts = parsed?.candidates?.[0]?.content?.parts;
+                    if (Array.isArray(parts)) {
+                      for (const part of parts) {
+                        if (part?.text) {
+                          fullReply += part.text;
+                          sendEvent({ type: "delta", text: part.text });
+                        }
+                      }
+                    }
+                  } catch {
+                    // Ignore malformed chunk
+                  }
+                };
+
+                try {
+                  while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    sseBuffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+                    const blocks = sseBuffer.split("\n\n");
+                    sseBuffer = blocks.pop() || "";
+                    for (const block of blocks) {
+                      processBlock(block);
+                    }
+                  }
+                  if (sseBuffer.trim()) {
+                    processBlock(sseBuffer);
+                  }
+
+                  const cleanReply =
+                    fullReply.trim() ||
+                    buildDynamicFallbackReply(message, dataSnapshot, leadInfo, leadCaptured, isHireIntent);
+
+                  if (!fullReply.trim()) {
+                    sendEvent({ type: "delta", text: cleanReply });
+                  }
+
+                  sendEvent({ type: "done", ...buildFinalMeta(cleanReply, model) });
+                } catch (streamErr) {
+                  console.warn("[AI Chat SSE] Stream interrupted:", streamErr);
+                  const fallbackText =
+                    fullReply.trim() ||
+                    buildDynamicFallbackReply(message, dataSnapshot, leadInfo, leadCaptured, isHireIntent);
+                  if (!fullReply.trim()) {
+                    sendEvent({ type: "delta", text: fallbackText });
+                  }
+                  sendEvent({
+                    type: "done",
+                    ...buildFinalMeta(fallbackText, fullReply.trim() ? model : "dynamic-knowledge-engine"),
+                  });
+                } finally {
+                  controller.close();
+                }
+              },
+            });
+
+            return new Response(stream, {
+              headers: {
+                "Content-Type": "text/event-stream; charset=utf-8",
+                "Cache-Control": "no-cache, no-transform",
+                Connection: "keep-alive",
+              },
+            });
+          } catch (err) {
+            console.warn(`[AI Chat SSE] ${model} failed:`, err);
           }
         }
-      } catch (geminiErr) {
-        console.warn("Gemini call error, falling back to dynamic engine:", geminiErr);
+      }
+
+      // Fallback SSE stream when Gemini is unavailable
+      const fallbackReply = buildDynamicFallbackReply(
+        message,
+        dataSnapshot,
+        leadInfo,
+        leadCaptured,
+        isHireIntent
+      );
+      const fallbackStream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(`data: ${JSON.stringify({ type: "delta", text: fallbackReply })}\n\n`)
+          );
+          controller.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({
+                type: "done",
+                ...buildFinalMeta(fallbackReply, "dynamic-knowledge-engine"),
+              })}\n\n`
+            )
+          );
+          controller.close();
+        },
+      });
+
+      return new Response(fallbackStream, {
+        headers: {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+        },
+      });
+    }
+
+    // === NON-STREAMING JSON MODE ===
+    if (geminiKey) {
+      for (const model of FAST_CHAT_MODELS) {
+        try {
+          const geminiRes = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiKey}`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              signal: AbortSignal.timeout(10000),
+              body: JSON.stringify({
+                contents,
+                systemInstruction: { parts: [{ text: systemPrompt }] },
+                generationConfig: {
+                  temperature: 0.6,
+                  maxOutputTokens: 600,
+                },
+              }),
+            }
+          );
+
+          if (geminiRes.ok) {
+            const geminiData = await geminiRes.json();
+            const reply = geminiData?.candidates?.[0]?.content?.parts?.[0]?.text;
+            if (reply?.trim()) {
+              return NextResponse.json(buildFinalMeta(reply.trim(), model));
+            }
+          }
+        } catch (err) {
+          console.warn(`[AI Chat JSON] ${model} failed:`, err);
+        }
       }
     }
 
-    // 4. Smart Dynamic Knowledge Fallback Engine
-    let fallbackReply = "";
-
-    if (leadCaptured && leadInfo.email) {
-      fallbackReply = `Thank you${leadInfo.name ? " " + leadInfo.name : ""}! I've sent your project details and contact information directly to Zakaria. He will review your store scope and get back to you at ${leadInfo.email} within 24 hours. In the meantime, feel free to explore his case studies or technical stack!`;
-    } else if (isHireIntent) {
-      fallbackReply = `Zakaria is open for select custom Shopify OS 2.0 themes, headless storefronts, and architectural consulting! What's your name, email (or store URL), and what are you looking to build or optimize?`;
-    } else if (
-      lower.includes("project") ||
-      lower.includes("store") ||
-      lower.includes("work") ||
-      lower.includes("portfolio") ||
-      lower.includes("built")
-    ) {
-      const topProjects = (projects || []).slice(0, 3);
-      if (topProjects.length > 0) {
-        const list = topProjects
-          .map((p: any) => `• ${p.title}: ${p.description || "eCommerce project"}`)
-          .join("\n");
-        fallbackReply = `Zakaria has built a diverse range of modern eCommerce storefronts and web apps. Some featured highlights include:\n\n${list}\n\nYou can explore each project in detail in the Projects section!`;
-      } else {
-        fallbackReply = `Zakaria has developed a diverse portfolio of custom Shopify themes and full-stack web applications. You can view all featured work in the Projects section!`;
-      }
-    } else if (
-      lower.includes("case study") ||
-      lower.includes("case studies") ||
-      lower.includes("josh coppins") ||
-      lower.includes("swell") ||
-      lower.includes("becca")
-    ) {
-      if (caseStudies && caseStudies.length > 0) {
-        const csList = caseStudies
-          .slice(0, 3)
-          .map((cs: any) => `• ${cs.title}: ${cs.summary}`)
-          .join("\n\n");
-        fallbackReply = `Here are Zakaria's featured case studies detailing custom architecture and solutions:\n\n${csList}\n\nFeel free to explore the full breakdowns in the Case Studies section!`;
-      } else {
-        fallbackReply = `You can explore detailed case studies for Josh Coppins Motorcycles, Swell Sport, and Becca's Bags directly in the Case Studies section!`;
-      }
-    } else if (
-      lower.includes("contact") ||
-      lower.includes("email") ||
-      lower.includes("call") ||
-      lower.includes("reach") ||
-      lower.includes("touch")
-    ) {
-      const email = contact?.email || "zakaria.binmoti@gmail.com";
-      const linkedin = contact?.linkedin || "https://www.linkedin.com/in/zakariabinmoti";
-      fallbackReply = `You can reach Zakaria directly via email at ${email} or connect on LinkedIn at ${linkedin}. Feel free to drop your email and project overview right here as well!`;
-    } else if (
-      lower.includes("skill") ||
-      lower.includes("stack") ||
-      lower.includes("tech") ||
-      lower.includes("liquid") ||
-      lower.includes("next") ||
-      lower.includes("react") ||
-      lower.includes("shopify")
-    ) {
-      fallbackReply = `Zakaria specializes in the modern eCommerce ecosystem: Shopify OS 2.0 & Liquid architecture, Next.js & React storefronts, TypeScript, Tailwind CSS, and performance optimization. Backend proficiencies include Node.js, MongoDB, and REST/GraphQL APIs.`;
-    } else if (
-      lower.includes("rate") ||
-      lower.includes("pricing") ||
-      lower.includes("cost") ||
-      lower.includes("available") ||
-      lower.includes("availability")
-    ) {
-      fallbackReply = `Zakaria is available for custom Shopify theme development, headless builds, and architectural consulting. To get a quote for your project, what's your name, email, and store scope?`;
-    } else if (
-      lower.includes("who are you") ||
-      lower.includes("who is zakaria") ||
-      lower.includes("about") ||
-      lower.includes("background")
-    ) {
-      fallbackReply = `Zakaria Bin Moti is a Lead Software Engineer and Shopify OS 2.0 Architect with over 2 years of experience creating fast, conversion-optimized eCommerce storefronts and full-stack web applications.`;
-    } else {
-      fallbackReply = `Hi there! I am Zaki, Zakaria's AI assistant. Ask me anything about his Shopify development work, featured projects, tech stack, or how to get in touch with him!`;
-    }
-
-    const relatedProjects = findRelatedProjects(message, projects, isHireIntent);
-    const suggestedFollowUps = computeFollowUps(message, fallbackReply, isHireIntent, leadCaptured);
-
-    return NextResponse.json({
-      reply: fallbackReply,
-      provider: "dynamic-knowledge-engine",
-      relatedProjects,
-      suggestedFollowUps,
-      showLeadForm: isHireIntent && !leadCaptured,
+    const fallbackReply = buildDynamicFallbackReply(
+      message,
+      dataSnapshot,
+      leadInfo,
       leadCaptured,
-      leadData: leadCaptured ? leadInfo : undefined,
-    });
+      isHireIntent
+    );
+    return NextResponse.json(buildFinalMeta(fallbackReply, "dynamic-knowledge-engine"));
   } catch (error: any) {
     console.error("AI Chat Route Error:", error);
     return NextResponse.json(
